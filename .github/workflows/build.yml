@@ -48,4 +48,3 @@ jobs:
         with:
           name: robot-control-apk
           path: build_app/build/app/outputs/flutter-apk/app-release.apk
-```
