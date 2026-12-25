@@ -21,17 +21,11 @@ jobs:
 
       - name: Create project
         run: |
+          cp -r app/lib /tmp/flutter_lib
           flutter create --platforms=android app
           cp pubspec.yaml app/pubspec.yaml
-          mkdir -p app/lib
-          if [ -f lib/main.dart ]; then
-            cp -r lib/. app/lib/
-          elif [ -f app-lib-main.dart ]; then
-            cp app-lib-main.dart app/lib/main.dart
-          else
-            echo "ERROR: Flutter source file not found"
-            exit 1
-          fi
+          rm -rf app/lib
+          cp -r /tmp/flutter_lib app/lib
           rm -rf app/test
 
       - name: Android permissions and alarm service
