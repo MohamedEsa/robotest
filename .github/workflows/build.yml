@@ -1,3 +1,4 @@
+```yaml
 name: Build APK
 
 on:
@@ -23,10 +24,14 @@ jobs:
         run: |
           flutter create --platforms=android app
           cp pubspec.yaml app/pubspec.yaml
+          mkdir -p app/lib
           if [ -f lib/main.dart ]; then
             cp -r lib/. app/lib/
+          elif [ -f app-lib-main.dart ]; then
+            cp app-lib-main.dart app/lib/main.dart
           else
-            cp main.dart app/lib/main.dart
+            echo "ERROR: Flutter source file not found"
+            exit 1
           fi
           rm -rf app/test
 
@@ -84,3 +89,4 @@ jobs:
         with:
           name: apk
           path: app/build/app/outputs/flutter-apk/app-release.apk
+```
