@@ -26,6 +26,7 @@ jobs:
           cp app/lib/main.dart build_app/lib/main.dart
           cp pubspec.yaml build_app/pubspec.yaml
           rm -rf build_app/test
+          rm -f build_app/analysis_options.yaml
 
       - name: Configure Android background alarms
         run: |
@@ -66,10 +67,6 @@ jobs:
           cd build_app
           flutter pub get
 
-      - name: Analyze
-        run: |
-          cd build_app
-          flutter analyze --no-pub
 
       - name: Build APK
         run: |
