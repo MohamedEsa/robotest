@@ -4,10 +4,68 @@ import 'dart:io';
 import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:android_alarm_manager_plus/android_alarm_manager_plus.dart';
+import 'package:permission_handler/permission_handler.dart';
+
+
+// Runs in Android's background isolate when a date-based plan is due.
+@pragma('vm:entry-point')
+Future<void> backgroundCleanAlarm(int id, Map<String, dynamic> params) async {
+  WidgetsFlutterBinding.ensureInitialized();
+
+  final ip = '${params['ip'] ?? ''}';
+  final mapId = '${params['map'] ?? ''}';
+  final area = params['area'];
+  final power = '${params['power'] ?? 1}';
+  if (ip.isEmpty || mapId.isEmpty) return;
+
+  final client = HttpClient()
+    ..connectionTimeout = const Duration(seconds: 8)
+    ..badCertificateCallback = (cert, host, port) => host == ip;
+
+  try {
+    final query = <String, String>{
+      'map_id': mapId,
+      if (area != null) 'area_ids': '$area',
+      'cleaning_parameter_set': power,
+      'cleaning_strategy_mode': '4',
+    };
+    final uri = Uri.https(ip, '/set/clean_map', query);
+    final request = await client.getUrl(uri);
+    final response = await request.close().timeout(const Duration(seconds: 12));
+    await response.drain<void>();
+  } catch (_) {
+    // Background execution is best-effort; the next app launch shows the plan.
+  } finally {
+    client.close(force: true);
+  }
+
+  // Re-arm repeating plans. A one-time plan is not re-created.
+  final repeatDays = (params['repeat'] as num?)?.toInt() ?? 0;
+  if (repeatDays > 0) {
+    final next = DateTime.now().add(Duration(days: repeatDays));
+    final nextParams = Map<String, dynamic>.from(params)
+      ..['at'] = next.toIso8601String();
+    await AndroidAlarmManager.initialize();
+    await AndroidAlarmManager.oneShotAt(
+      next,
+      id,
+      backgroundCleanAlarm,
+      exact: true,
+      allowWhileIdle: true,
+      wakeup: true,
+      rescheduleOnReboot: true,
+      params: nextParams,
+    );
+  }
+}
 
 final dark = ValueNotifier<bool>(false);
 
-void main() => runApp(ValueListenableBuilder<bool>(
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await AndroidAlarmManager.initialize();
+  runApp(ValueListenableBuilder<bool>(
       valueListenable: dark,
       builder: (_, d, __) => MaterialApp(
         debugShowCheckedModeBanner: false,
@@ -17,6 +75,7 @@ void main() => runApp(ValueListenableBuilder<bool>(
         home: const Home(),
       ),
     ));
+}
 
 class Home extends StatefulWidget {
   const Home({super.key});
@@ -41,87 +100,11 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   bool live = true, busy = false;
   Point<num>? pose;
   final List<Point<num>> trail = [];
-  List<dynamic> plans = [], tasks = [];
+  List<dynamic> plans = [];
   static const week = {6: 'السبت', 7: 'الأحد', 1: 'الاتنين', 2: 'التلات', 3: 'الأربع', 4: 'الخميس', 5: 'الجمعة'};
 
-  // ---------- مواعيد متخزنة جوه المكنسة ----------
-  Future<void> loadTasks() async {
-    try {
-      final r = await api('get/schedule');
-      if (mounted) setState(() => tasks = r['schedule'] ?? []);
-    } catch (e) {
-      say('مش عارف أقرا مواعيد المكنسة: $e');
-    }
-  }
+  // Internal robot schedules are intentionally not used.
 
-  Future<void> toggleTask(dynamic t, bool on) async {
-    if (!await send('modify_scheduled_task', {'task_id': '${t['task_id']}', 'enabled': on ? '1' : '0'})) return;
-    await Future.delayed(const Duration(seconds: 2));
-    await loadTasks();
-  }
-
-  Future<void> removeTask(dynamic t) async {
-    if (!await ask('تمسح الميعاد من المكنسة؟')) return;
-    await send('delete_scheduled_task', {'task_id': '${t['task_id']}'});
-    await Future.delayed(const Duration(seconds: 2));
-    await loadTasks();
-    if (tasks.any((x) => x['task_id'] == t['task_id'])) say('المكنسة ممسحتوش، تقدر توقفه من الزرار');
-  }
-
-  Future<void> editTask([dynamic old]) async {
-    final area = await pick<int>({
-      -1: 'الخريطة كلها',
-      for (final a in map['areas'])
-        if (a['area_state'] != 'blocking') a['id'] as int: map['names']['${a['id']}'] ?? 'غرفة ${a['id']}',
-    });
-    if (area == null || !mounted) return;
-    final time = await showTimePicker(
-        context: context,
-        initialTime: old == null ? TimeOfDay.now() : TimeOfDay(hour: old['time']['hour'], minute: old['time']['min']));
-    if (time == null || !mounted) return;
-    final days = <int>{...List<int>.from(old?['time']['days_of_week'] ?? week.keys)};
-    final ok = await showDialog<bool>(
-        context: context,
-        builder: (c) => StatefulBuilder(
-            builder: (c, set) => AlertDialog(
-                  title: const Text('أيام التنظيف'),
-                  content: Wrap(spacing: 6, children: [
-                    for (final d in week.entries)
-                      FilterChip(
-                          label: Text(d.value),
-                          selected: days.contains(d.key),
-                          onSelected: (v) => set(() => v ? days.add(d.key) : days.remove(d.key))),
-                  ]),
-                  actions: [FilledButton(onPressed: () => Navigator.pop(c, true), child: const Text('حفظ'))],
-                )));
-    if (ok != true || days.isEmpty) return;
-    await loadTasks();
-    final before = {for (final t in tasks) t['task_id']};
-    final sent = await send('add_scheduled_task', {
-      'map_id': '$mapId',
-      'days_of_week': (days.toList()..sort()).join(','),
-      'hour': '${time.hour}',
-      'min': '${time.minute}',
-      'sec': '0',
-      'enabled': '1',
-      'cleaning_parameter_set': '$power',
-      'cleaning_mode': area == -1 ? '1' : '2',
-      if (area != -1) 'parameters': '$area',
-    });
-    if (!sent) return;
-    await Future.delayed(const Duration(seconds: 2));
-    await loadTasks();
-    // نتأكد إن المكنسة حفظت الميعاد صح قبل ما نمسح القديم
-    final saved_ = tasks.any((t) =>
-        !before.contains(t['task_id']) &&
-        t['time']['hour'] == time.hour &&
-        t['time']['min'] == time.minute &&
-        (t['time']['days_of_week'] as List).toSet().containsAll(days) &&
-        (t['time']['days_of_week'] as List).length == days.length);
-    if (!saved_) return say('المكنسة محفظتش الميعاد زي ما طلبت، راجع القايمة');
-    if (old != null) await removeTask(old);
-    say('الميعاد اتحفظ جوه المكنسة');
-  }
   late final HttpClient client = HttpClient()
     ..connectionTimeout = const Duration(seconds: 4)
     // نقبل شهادة الروبوت فقط
@@ -144,6 +127,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         plans = jsonDecode(p.getString('plans') ?? '[]');
         if (saved['$mapId'] != null) map = jsonDecode(jsonEncode(saved['$mapId']));
       });
+      _restorePlanAlarms();
     });
     _poll();
   }
@@ -277,37 +261,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   Future<void> _savePlans() async => prefs?.setString('plans', jsonEncode(plans));
 
   Future<void> _tick() async {
-    final now = DateTime.now();
-    for (final p in List.of(plans)) {
-      final at = DateTime.parse(p['at']);
-      if (p['on'] != true || at.isAfter(now)) continue;
-      final late = now.difference(at).inMinutes >= 10;
-      // لو المكنسة مشغولة أو مش متصلة نستنى لحد 10 دقايق
-      if (!late && (status == null || busy)) continue;
-      var ok = false;
-      if (!late) {
-        ok = await send('clean_map', {
-          'map_id': '${p['map']}',
-          if (p['area'] != null) 'area_ids': '${p['area']}',
-          'cleaning_parameter_set': '$power',
-          'cleaning_strategy_mode': '4',
-        });
-        if (!ok) continue;
-        busy = true;
-      }
-      final step = p['repeat'] as int;
-      var next = at;
-      while (step > 0 && !next.isAfter(now)) {
-        next = DateTime(next.year, next.month, next.day + step, next.hour, next.minute);
-      }
-      if (!mounted) return;
-      setState(() {
-        p['last'] = ok ? 'اتنفذ' : 'فات الميعاد';
-        p['at'] = next.toIso8601String();
-        if (step == 0) p['on'] = false;
-      });
-      await _savePlans();
-    }
+    // Date-based plans are executed by Android AlarmManager, not app polling.
   }
 
   Future<T?> pick<T>(Map<T, String> items) => showModalBottomSheet<T>(
@@ -315,6 +269,58 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       builder: (c) => ListView(shrinkWrap: true, children: [
             for (final e in items.entries) ListTile(title: Text(e.value), onTap: () => Navigator.pop(c, e.key)),
           ]));
+
+
+  int _alarmId(Map<String, dynamic> p) {
+    final raw = p['alarmId'];
+    if (raw is num) return raw.toInt();
+    final value = DateTime.parse(p['at']).millisecondsSinceEpoch % 2000000000;
+    return value < 1 ? value + 1 : value;
+  }
+
+  Future<bool> _armPlan(Map<String, dynamic> p) async {
+    final at = DateTime.parse(p['at']);
+    if (at.isBefore(DateTime.now())) return false;
+
+    // Android 14+ may require the user to grant exact-alarm access in Settings.
+    final exactStatus = await Permission.scheduleExactAlarm.status;
+    if (!exactStatus.isGranted) {
+      final requested = await Permission.scheduleExactAlarm.request();
+      if (!requested.isGranted) {
+        say('فعّل صلاحية المنبهات الدقيقة من إعدادات أندرويد');
+        return false;
+      }
+    }
+
+    final id = _alarmId(p);
+    p['alarmId'] = id;
+    return AndroidAlarmManager.oneShotAt(
+      at,
+      id,
+      backgroundCleanAlarm,
+      exact: true,
+      allowWhileIdle: true,
+      wakeup: true,
+      rescheduleOnReboot: true,
+      params: {
+        'ip': ip,
+        'map': p['map'],
+        'area': p['area'],
+        'power': power,
+        'repeat': p['repeat'] ?? 0,
+        'at': p['at'],
+      },
+    );
+  }
+
+  Future<void> _restorePlanAlarms() async {
+    for (final p in plans) {
+      if (p['on'] == true) {
+        try { await _armPlan(p); } catch (_) {}
+      }
+    }
+    await _savePlans();
+  }
 
   Future<void> addPlan([int? area]) async {
     if (area == null) {
@@ -344,8 +350,10 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           'repeat': step,
           'on': true,
         }));
+    final plan = plans.last as Map<String, dynamic>;
+    final armed = await _armPlan(plan);
     await _savePlans();
-    say('الميعاد اتحفظ');
+    say(armed ? 'الميعاد اتحفظ وهيشتغل والتطبيق مقفول' : 'اتحفظ الميعاد لكن تعذر تفعيل منبه أندرويد');
   }
 
   Future<void> deleteMap() async {
@@ -623,44 +631,44 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         ]),
       ];
 
+
   List<Widget> planTab() => [
-        Text('مواعيد جوه المكنسة (تشتغل والتطبيق مقفول)', style: Theme.of(context).textTheme.titleMedium),
-        wrap([btn('ميعاد جديد', Icons.add, editTask), btn('تحديث', Icons.refresh, loadTasks)]),
-        for (final t in tasks)
-          card([
-            ListTile(
-              title: Text(TimeOfDay(hour: t['time']['hour'], minute: t['time']['min']).format(context),
-                  style: Theme.of(context).textTheme.headlineMedium),
-              subtitle: Text('${(t['time']['days_of_week'] as List).map((d) => week[d]).join('، ')}\nخريطة ${t['task']['map_id']} • ${t['task']['cleaning_mode'] == 1 ? 'الكل' : 'غرف ${t['task']['parameters']}'}'),
-              trailing: Switch(value: t['enabled'] == 1 || t['enabled'] == true, onChanged: (v) => toggleTask(t, v)),
-            ),
-            wrap([
-              TextButton.icon(onPressed: () => editTask(t), icon: const Icon(Icons.edit), label: const Text('تغيير')),
-              TextButton.icon(onPressed: () => removeTask(t), icon: const Icon(Icons.delete_outline), label: const Text('مسح')),
-            ]),
-          ]),
-        const Divider(height: 32),
-        const Text('ميعاد بتاريخ محدد (لازم التطبيق يبقى مفتوح)'),
-        btn('ميعاد بتاريخ', Icons.event, addPlan),
+        Text('مواعيد التنظيف بالتاريخ والوقت', style: Theme.of(context).textTheme.titleMedium),
+        const SizedBox(height: 8),
+        btn('ميعاد جديد', Icons.add, addPlan),
         for (final p in plans)
           Card(
-              child: ListTile(
-            title: Text('${p['name']} • خريطة ${p['map']}'),
-            subtitle: Text('${p['at'].substring(0, 16).replaceFirst('T', '  ')}  •  ${const {0: 'مرة', 1: 'يومي', 7: 'أسبوعي'}[p['repeat']]}  ${p['last'] ?? ''}'),
-            leading: Switch(
-                value: p['on'],
-                onChanged: (v) {
-                  if (v && p['repeat'] == 0 && DateTime.parse(p['at']).isBefore(DateTime.now())) return say('الميعاد فات، اعمل ميعاد جديد');
+            child: ListTile(
+              title: Text('${p['name']} • خريطة ${p['map']}'),
+              subtitle: Text(
+                '${p['at'].toString().substring(0, 16).replaceFirst('T', '  ')}'
+                ' • ${const {0: 'مرة واحدة', 1: 'يومي', 7: 'أسبوعي'}[p['repeat']]}'
+                ' • ${p['last'] ?? 'مجدول'}',
+              ),
+              leading: Switch(
+                value: p['on'] == true,
+                onChanged: (v) async {
                   setState(() => p['on'] = v);
-                  _savePlans();
-                }),
-            trailing: IconButton(
+                  final id = _alarmId(p);
+                  if (v) {
+                    final ok = await _armPlan(p);
+                    if (!ok) say('تعذر تفعيل الميعاد');
+                  } else {
+                    await AndroidAlarmManager.cancel(id);
+                  }
+                  await _savePlans();
+                },
+              ),
+              trailing: IconButton(
                 icon: const Icon(Icons.delete_outline),
-                onPressed: () {
+                onPressed: () async {
+                  await AndroidAlarmManager.cancel(_alarmId(p));
                   setState(() => plans.remove(p));
-                  _savePlans();
-                }),
-          )),
+                  await _savePlans();
+                },
+              ),
+            ),
+          ),
       ];
 
   List<Widget> settingsTab() => [
@@ -736,8 +744,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
               held = false;
               _manualOff();
               setState(() => tab = i);
-              if (i == 2) loadTasks();
-            },
+              },
             destinations: const [
               NavigationDestination(icon: Icon(Icons.home), label: 'الرئيسية'),
               NavigationDestination(icon: Icon(Icons.map), label: 'الخرائط'),
