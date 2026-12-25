@@ -302,14 +302,6 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       allowWhileIdle: true,
       wakeup: true,
       rescheduleOnReboot: true,
-      params: {
-        'ip': ip,
-        'map': p['map'],
-        'area': p['area'],
-        'power': power,
-        'repeat': p['repeat'] ?? 0,
-        'at': p['at'],
-      },
     );
   }
 
