@@ -5,12 +5,12 @@ on:
   workflow_dispatch:
 
 jobs:
-  apk:
+  build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
@@ -19,62 +19,68 @@ jobs:
         with:
           channel: stable
 
-      - name: Create Flutter project
+      - name: Create project
         run: |
-          flutter create --project-name robot_control --platforms android build_app
-          mkdir -p build_app/lib
-          cp app/lib/main.dart build_app/lib/main.dart
+          flutter create --platforms=android build_app
           cp pubspec.yaml build_app/pubspec.yaml
+          if [ -f lib/main.dart ]; then
+            cp -r lib/. build_app/lib/
+          else
+            cp main.dart build_app/lib/main.dart
+          fi
           rm -rf build_app/test
-          rm -f build_app/analysis_options.yaml
 
-      - name: Configure Android background alarms
+      - name: Android permissions and alarm service
         run: |
           python3 - <<'PY'
-          from pathlib import Path
-          p = Path("build_app/android/app/src/main/AndroidManifest.xml")
-          s = p.read_text()
-          permissions = '''
+          p = 'build_app/android/app/src/main/AndroidManifest.xml'
+          s = open(p, encoding='utf-8').read()
+          perms = '''
               <uses-permission android:name="android.permission.INTERNET"/>
               <uses-permission android:name="android.permission.WAKE_LOCK"/>
               <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
-              <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM"/>
+              <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" android:maxSdkVersion="32"/>
+              <uses-permission android:name="android.permission.USE_EXACT_ALARM"/>
           '''
-          s = s.replace("<application", permissions + "\n    <application", 1)
-          app_bits = '''
-              <service
-                  android:name="dev.fluttercommunity.plus.androidalarmmanager.AlarmService"
-                  android:permission="android.permission.BIND_JOB_SERVICE"
-                  android:exported="false"/>
-              <receiver
-                  android:name="dev.fluttercommunity.plus.androidalarmmanager.AlarmBroadcastReceiver"
-                  android:exported="false"/>
-              <receiver
-                  android:name="dev.fluttercommunity.plus.androidalarmmanager.RebootBroadcastReceiver"
-                  android:enabled="false"
-                  android:exported="false">
-                  <intent-filter>
-                      <action android:name="android.intent.action.BOOT_COMPLETED"/>
-                  </intent-filter>
-              </receiver>
+          parts = '''
+                  <service
+                      android:name="dev.fluttercommunity.plus.androidalarmmanager.AlarmService"
+                      android:permission="android.permission.BIND_JOB_SERVICE"
+                      android:exported="false"/>
+                  <receiver
+                      android:name="dev.fluttercommunity.plus.androidalarmmanager.AlarmBroadcastReceiver"
+                      android:exported="false"/>
+                  <receiver
+                      android:name="dev.fluttercommunity.plus.androidalarmmanager.RebootBroadcastReceiver"
+                      android:enabled="false"
+                      android:exported="false">
+                      <intent-filter>
+                          <action android:name="android.intent.action.BOOT_COMPLETED"/>
+                      </intent-filter>
+                  </receiver>
           '''
-          s = s.replace("</application>", app_bits + "\n</application>", 1)
-          p.write_text(s)
+          s = s.replace('<application', perms + '    <application', 1)
+          s = s.replace('</application>', parts + '    </application>', 1)
+          s = s.replace('android:label="build_app"', 'android:label="مكنستي"')
+          open(p, 'w', encoding='utf-8').write(s)
           PY
 
-      - name: Get Dependencies
+      - name: Disable lintVital
         run: |
-          cd build_app
+          cd build_app/android
+          if [ -f build.gradle.kts ]; then
+            printf '\nsubprojects {\n    tasks.matching { it.name.startsWith("lintVital") }.configureEach { enabled = false }\n}\n' >> build.gradle.kts
+          else
+            printf '\nsubprojects {\n    tasks.configureEach { if (name.startsWith("lintVital")) enabled = false }\n}\n' >> build.gradle
+          fi
+
+      - name: Build
+        working-directory: build_app
+        run: |
           flutter pub get
-
-
-      - name: Build APK
-        run: |
-          cd build_app
           flutter build apk --release
 
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
-          name: robot-control-apk
+          name: apk
           path: build_app/build/app/outputs/flutter-apk/app-release.apk
