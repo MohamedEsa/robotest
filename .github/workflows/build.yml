@@ -21,19 +21,19 @@ jobs:
 
       - name: Create project
         run: |
-          flutter create --platforms=android build_app
-          cp pubspec.yaml build_app/pubspec.yaml
+          flutter create --platforms=android app
+          cp pubspec.yaml app/pubspec.yaml
           if [ -f lib/main.dart ]; then
-            cp -r lib/. build_app/lib/
+            cp -r lib/. app/lib/
           else
-            cp main.dart build_app/lib/main.dart
+            cp main.dart app/lib/main.dart
           fi
-          rm -rf build_app/test
+          rm -rf app/test
 
       - name: Android permissions and alarm service
         run: |
           python3 - <<'PY'
-          p = 'build_app/android/app/src/main/AndroidManifest.xml'
+          p = 'app/android/app/src/main/AndroidManifest.xml'
           s = open(p, encoding='utf-8').read()
           perms = '''
               <uses-permission android:name="android.permission.INTERNET"/>
@@ -61,13 +61,13 @@ jobs:
           '''
           s = s.replace('<application', perms + '    <application', 1)
           s = s.replace('</application>', parts + '    </application>', 1)
-          s = s.replace('android:label="build_app"', 'android:label="مكنستي"')
+          s = s.replace('android:label="app"', 'android:label="مكنستي"')
           open(p, 'w', encoding='utf-8').write(s)
           PY
 
       - name: Disable lintVital
         run: |
-          cd build_app/android
+          cd app/android
           if [ -f build.gradle.kts ]; then
             printf '\nsubprojects {\n    tasks.matching { it.name.startsWith("lintVital") }.configureEach { enabled = false }\n}\n' >> build.gradle.kts
           else
@@ -75,7 +75,7 @@ jobs:
           fi
 
       - name: Build
-        working-directory: build_app
+        working-directory: app
         run: |
           flutter pub get
           flutter build apk --release
@@ -83,4 +83,4 @@ jobs:
       - uses: actions/upload-artifact@v6
         with:
           name: apk
-          path: build_app/build/app/outputs/flutter-apk/app-release.apk
+          path: app/build/app/outputs/flutter-apk/app-release.apk
